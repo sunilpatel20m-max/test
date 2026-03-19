@@ -1,0 +1,871 @@
+import socket
+import struct
+import threading
+import zitado_pb2
+import httpx
+import time
+import re
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad, unpad
+import json
+from flask import Flask, request, jsonify
+import data_pb2
+import encode_id_clan_pb2
+import reqClan_pb2
+import jwt as pyjwt
+import os
+import asyncio
+import aiohttp
+import sys
+import base64
+import hashlib
+import datetime
+
+# Add extracted2 to path for protobuf imports
+sys.path.append(os.path.join(os.getcwd(), 'extracted2'))
+sys.path.append(os.path.join(os.getcwd(), 'extracted2', 'Pb2'))
+
+import MajoRLoGinrEq_pb2
+import MajorLoginRes_pb2
+import PorTs_pb2
+import sQ_pb2
+
+from flask_cors import CORS
+
+app = Flask(__name__)
+CORS(app)
+
+# --- GLOBAL SETTINGS ---
+freefire_version = "OB52"
+key = bytes([89, 103, 38, 116, 99, 37, 68, 69,
+             117, 104, 54, 37, 90, 99, 94, 56])
+iv = bytes([54, 111, 121, 90, 68, 114, 50, 50,
+            69, 51, 121, 99, 104, 106, 77, 37])
+
+JWT_REGEX = re.compile(r'(eyJ[A-Za-z0-9_\-\.=]+)')
+
+# --- GARENA CONSTANTS ---
+GARENA_CLIENT_ID = "100067"
+GARENA_CLIENT_SECRET = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
+
+# --- FIXED KEYS FOR MAJORLOGIN ---
+FIXED_KEY = bytes([89, 103, 38, 116, 99, 37, 68, 69, 117, 104, 54, 37, 90, 99, 94, 56])
+FIXED_IV = bytes([54, 111, 121, 90, 68, 114, 50, 50, 69, 51, 121, 99, 104, 106, 77, 37])
+
+# ==========================================
+#  HELPER FUNCTIONS (LOGIN & TOKENS)
+# ==========================================
+
+async def get_jwt_token_via_handshake(uid, password, region="IND"):
+    """Get JWT token using the official Garena + MajorLogin handshake."""
+    login_host = "loginbp.ggblueshark.com"
+    
+    async with aiohttp.ClientSession() as session:
+        # 1. Garena
+        url = "https://100067.connect.garena.com/oauth/guest/token/grant"
+        data = {
+            "uid": str(uid),
+            "password": str(password),
+            "response_type": "token",
+            "client_type": "2",
+            "client_secret": GARENA_CLIENT_SECRET,
+            "client_id": GARENA_CLIENT_ID
+        }
+        try:
+            async with session.post(url, data=data, timeout=15.0, ssl=False) as resp:
+                if resp.status != 200:
+                    # print(f"[Tokens] Garena failed for {uid}: {resp.status}")
+                    return None
+                j = await resp.json()
+                access_token = j.get("access_token")
+                open_id = j.get("open_id")
+        except Exception as e:
+            # print(f"[Tokens] Garena error for {uid}: {e}")
+            return None
+        
+        if not access_token: return None
+
+        # 2. MajorLogin (Binary Template)
+        OLD_ACCESS_TOKEN = "ff90c07eb9815af30a43b4a9f6019516e0e4c703b44092516d0defa4cef51f2a"
+        OLD_OPEN_ID = "996a629dbcdb3964be6b6978f5d814db"
+        template_hex = "1a13323032352d30372d33302031313a30323a3531220966726565206669726528013a07312e3132302e31422c416e64726f6964204f5320372e312e32202f204150492d323320284e32473438482f373030323530323234294a0848616e6468656c645207416e64726f69645a045749464960c00c68840772033332307a1f41524d7637205646507633204e454f4e20564d48207c2032343635207c203480019a1b8a010f416472656e6f2028544d292036343092010d4f70656e474c20455320332e319a012b476f6f676c657c31663361643662372d636562342d343934622d383730622d623164616364373230393131a2010c3139372e312e31322e313335aa0102656eb201203939366136323964626364623339363462653662363937386635643831346462ba010134c2010848616e6468656c64ca011073616d73756e6720534d2d473935354eea014066663930633037656239383135616633306134336234613966363031393531366530653463373033623434303932353136643064656661346365663531663261f00101ca0207416e64726f6964d2020457494649ca03203734323862323533646566633136343031386336303461316562626665626466e003daa907e803899b07f003bf0ff803ae088004999b078804daa9079004999b079804daa907c80403d204262f646174612f6170702f636f6d2e6474732e667265656669726574682d312f6c69622f61726de00401ea044832303837663631633139663537663261663465376665666630623234643964397c2f646174612f6170702f636f6d2e6474732e667265656669726574682d312f626173652e61706bf00403f804018a050233329a050a32303139313138363933a80503b205094f70656e474c455332b805ff7fc00504e005dac901ea0507616e64726f6964f2055c4b71734854394748625876574c6668437950416c52526873626d43676542557562555551317375746d525536634e30524f3751453141486e496474385963784d614c575437636d4851322b7374745279377830663935542b6456593d8806019006019a060134a2060134b2061e40001147550d0c074f530b4d5c584d57416657545a065f2a091d6a0d5033"
+        
+        now_str = str(datetime.datetime.now())[:19]
+        pyl_bytes = bytes.fromhex(template_hex)
+        pyl_bytes = pyl_bytes.replace(OLD_ACCESS_TOKEN.encode(), access_token.encode())
+        pyl_bytes = pyl_bytes.replace(OLD_OPEN_ID.encode(), open_id.encode())
+        pyl_bytes = pyl_bytes.replace(b"2025-07-30 11:02:51", now_str.encode())
+        
+        cipher_enc = AES.new(FIXED_KEY, AES.MODE_CBC, FIXED_IV)
+        pyl_enc = cipher_enc.encrypt(pad(pyl_bytes, AES.block_size))
+        
+        ml_headers = {
+            "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 7.1.2; ASUS_Z01QD Build/QKQ1.190825.002)",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "ReleaseVersion": "OB52",
+            "X-GA": "v1 1",
+            "Connection": "Keep-Alive"
+        }
+        
+        try:
+            async with session.post(f"https://{login_host}/MajorLogin", data=pyl_enc, headers=ml_headers, timeout=15.0, ssl=False) as resp:
+                if resp.status != 200:
+                    return None
+                res_body = await resp.read()
+            
+            ml_res = MajorLoginRes_pb2.MajorLoginRes()
+            try:
+                ml_res.ParseFromString(res_body)
+            except:
+                cipher_dec = AES.new(FIXED_KEY, AES.MODE_CBC, FIXED_IV)
+                dec_body = unpad(cipher_dec.decrypt(res_body), AES.block_size)
+                ml_res.ParseFromString(dec_body)
+            
+            fields = {f[0].number: f[1] for f in ml_res.ListFields()}
+            return fields.get(8) # session_token
+        except:
+            return None
+
+
+def get_region_from_jwt(jwt_token):
+    try:
+        decoded = pyjwt.decode(jwt_token, options={"verify_signature": False})
+        lock_region = decoded.get('lock_region', 'IND')
+        return lock_region.upper()
+    except Exception as e:
+        return 'IND'
+
+
+def get_region_url(region):
+    region = region.upper()
+    if region == "IND":
+        return "https://client.ind.freefiremobile.com"
+    elif region in ["BR", "US", "SAC", "NA"]:
+        return "https://client.us.freefiremobile.com/"
+    else:
+        return "https://clientbp.ggblueshark.com/"
+
+
+def create_join_payload(clan_id):
+    message = reqClan_pb2.MyMessage()
+    message.field_1 = int(clan_id)
+    serialized_data = message.SerializeToString()
+    cipher = AES.new(key, AES.MODE_CBC, iv)
+    encrypted_data = cipher.encrypt(pad(serialized_data, AES.block_size))
+    return encrypted_data
+
+
+def get_clan_info(base_url, jwt_token, clan_id):
+    try:
+        json_data = json.dumps({"1": int(clan_id), "2": 1})
+        my_data = encode_id_clan_pb2.MyData()
+        json_obj = json.loads(json_data)
+        my_data.field1 = json_obj["1"]
+        my_data.field2 = json_obj["2"]
+
+        data_bytes = my_data.SerializeToString()
+        cipher = AES.new(key, AES.MODE_CBC, iv)
+        encrypted_info_data = cipher.encrypt(pad(data_bytes, 16))
+
+        info_url = f"{base_url}/GetClanInfoByClanID"
+
+        headers = {
+            "Expect": "100-continue",
+            "Authorization": f"Bearer {jwt_token}",
+            "X-Unity-Version": "2018.4.11f1",
+            "X-GA": "v1 1",
+            "ReleaseVersion": freefire_version,
+            "Content-Type": "application/octet-stream",
+            "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 11; SM-A305F Build/RP1A.200720.012)",
+            "Host": base_url.replace("https://", ""),
+            "Connection": "Keep-Alive",
+            "Accept-Encoding": "gzip"
+        }
+
+        with httpx.Client(timeout=30.0) as client_info:
+            info_response = client_info.post(
+                info_url, headers=headers, content=encrypted_info_data)
+
+        if info_response.status_code == 200:
+            resp_info = data_pb2.response()
+            resp_info.ParseFromString(info_response.content)
+            return {
+                "clan_name": getattr(resp_info, "special_code", "Unknown"),
+                "clan_level": getattr(resp_info, "level", "Unknown")
+            }
+        else:
+            return {"clan_name": "Unknown", "clan_level": "Unknown"}
+    except Exception as e:
+        return {"clan_name": "Unknown", "clan_level": "Unknown"}
+
+
+async def get_tokens_for_region(region):
+    region = region.upper()
+    token_filename = f"token_{region.lower()}.json"
+    account_filename = f"account_{region.lower()}.json"
+    tokens = []
+
+    if os.path.exists(token_filename):
+        try:
+            with open(token_filename, "r", encoding="utf-8") as f:
+                tokens = json.load(f)
+        except: pass
+
+    if not tokens and os.path.exists(account_filename):
+        try:
+            with open(account_filename, "r", encoding="utf-8") as f:
+                accounts = json.load(f)
+
+            print(f"[Tokens] Generating fresh tokens for {len(accounts)} accounts using handshake...", flush=True)
+            for i, account in enumerate(accounts):
+                uid = account.get("uid")
+                password = account.get("password")
+                if uid and password:
+                    token = await get_jwt_token_via_handshake(uid, password, region)
+                    if token:
+                        tokens.append({"uid": uid, "token": token})
+                        if (i + 1) % 10 == 0 or (i + 1) == len(accounts):
+                            print(f"[Tokens] Progress: {i + 1}/{len(accounts)}", flush=True)
+                    else:
+                        print(f"[Tokens] Failed to get token for {uid}", flush=True)
+                    await asyncio.sleep(0.05)
+
+            if tokens:
+                print(f"[Tokens] Saved {len(tokens)} tokens to {token_filename}", flush=True)
+                with open(token_filename, "w", encoding="utf-8") as f:
+                    json.dump(tokens, f, indent=2)
+        except Exception as e:
+            print(f"[Tokens] Error: {e}")
+    return tokens
+
+
+async def send_single_join_request(session, base_url, token, encrypted_data, uid):
+    try:
+        url = f"{base_url}/RequestJoinClan"
+        host = base_url.replace("https://", "")
+
+        headers = {
+            "Expect": "100-continue",
+            "Authorization": f"Bearer {token}",
+            "X-Unity-Version": "2018.4.11f1",
+            "X-GA": "v1 1",
+            "ReleaseVersion": freefire_version,
+            "Content-Type": "application/octet-stream",
+            "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 11; SM-A305F Build/RP1A.200720.012)",
+            "Host": host,
+            "Connection": "Keep-Alive",
+            "Accept-Encoding": "gzip"
+        }
+
+        async with session.post(url, headers=headers, data=encrypted_data, timeout=30.0) as response:
+            status_code = response.status
+            if status_code == 200:
+                return {"uid": uid, "status": "success", "status_code": status_code}
+            else:
+                return {"uid": uid, "status": "failed", "status_code": status_code}
+
+    except asyncio.TimeoutError:
+        return {"uid": uid, "status": "failed", "status_code": 408}
+    except Exception as e:
+        return {"uid": uid, "status": "failed", "status_code": 500}
+
+
+async def send_bulk_join_requests(clan_id, region, tokens):
+    base_url = get_region_url(region)
+    encrypted_data = create_join_payload(clan_id)
+
+    successful_requests = 0
+    failed_requests = 0
+
+    # Ensure we have valid tokens (refresh if needed)
+    tokens = await get_tokens_for_region(region)
+    if not tokens:
+        return [], 0, 0
+
+    connector = aiohttp.TCPConnector(limit=10, limit_per_host=5)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        tasks = []
+        for account_data in tokens:
+            token = account_data.get("token")
+            uid = account_data.get("uid")
+
+            if not token:
+                continue
+
+            token_region = get_region_from_jwt(token)
+            if token_region != region:
+                continue
+
+            task = send_single_join_request(
+                session, base_url, token, encrypted_data, uid)
+            tasks.append(task)
+
+            await asyncio.sleep(0.1)
+
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    for result in results:
+        if isinstance(result, Exception):
+            failed_requests += 1
+            continue
+
+        if result.get("status") == "success":
+            successful_requests += 1
+        else:
+            failed_requests += 1
+
+    return results, successful_requests, failed_requests
+
+# ==========================================
+#  ROUTES (CLAN SPAM)
+# ==========================================
+
+@app.route('/spam_clan', methods=['GET'])
+def spam_clan():
+    clan_id = request.args.get('id')
+    region = request.args.get('region', 'IND').upper()
+
+    if not clan_id:
+        return jsonify({
+            "error": "clan_id is required"
+        }), 400
+
+    valid_regions = ['IND', 'BR', 'US', 'SAC', 'NA', 'BD']
+    if region not in valid_regions:
+        return jsonify({
+            "error": f"Invalid region"
+        }), 400
+
+    try:
+        tokens = get_tokens_for_region(region)
+
+        if not tokens:
+            return jsonify({
+                "error": f"No tokens found for region {region}"
+            }), 400
+
+        start_time = time.time()
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            results, successful_requests, failed_requests = loop.run_until_complete(
+                send_bulk_join_requests(clan_id, region, tokens)
+            )
+        finally:
+            loop.close()
+        end_time = time.time()
+
+        clan_info = {"clan_name": "Unknown", "clan_level": "Unknown"}
+        for account_data in tokens:
+            try:
+                token = account_data.get("token")
+                if token:
+                    base_url = get_region_url(region)
+                    clan_info = get_clan_info(base_url, token, clan_id)
+                    break
+            except:
+                pass
+
+        total_requests = len(tokens)
+        
+        response_data = {
+            "clan_id": clan_id,
+            "clan_name": clan_info.get("clan_name", "Unknown"),
+            "region": region,
+            "success": successful_requests,
+            "failed": failed_requests,
+            "total": total_requests,
+            "take_time": f"{end_time - start_time:.2f}s"
+        }
+
+        return jsonify(response_data)
+
+    except Exception as e:
+        return jsonify({
+            "error": "Server error"
+        }), 500
+
+# ==========================================
+#  GLORY FARMER BOT (REWRITTEN - CORRECT PROTOCOL)
+# ==========================================
+
+def _enc_varint(n):
+    """Encode integer as protobuf varint bytes"""
+    buf = []
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            b |= 0x80
+        buf.append(b)
+        if not n:
+            break
+    return bytes(buf)
+
+def _make_field_int(field_num, value):
+    """Create a protobuf varint field"""
+    tag = _enc_varint((field_num << 3) | 0)
+    return tag + _enc_varint(value)
+
+def _make_field_str(field_num, value):
+    """Create a protobuf length-delimited field"""
+    tag = _enc_varint((field_num << 3) | 2)
+    encoded = value.encode() if isinstance(value, str) else value
+    return tag + _enc_varint(len(encoded)) + encoded
+
+def _recv_exact(sock, n):
+    """Read exactly n bytes from socket"""
+    buf = b''
+    while len(buf) < n:
+        try:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        except Exception:
+            return None
+    return buf
+
+class GloryFarmer:
+    """
+    Automated Glory Farmer for Free Fire (OB52).
+    Performs dynamic handshake via HTTP and then maintains TCP connection.
+    """
+    def __init__(self, uid, password, region='IND'):
+        self.uid = str(uid)
+        self.password = password
+        self.region = region.upper()
+        self.running = True
+        self.sock = None
+        self.key = key
+        self.iv = iv
+        
+        # Connection params (fetched via handshake)
+        self.online_target = None
+        self.whisper_target = None
+        self.online_sock = None
+        self.whisper_sock = None
+        self.session_token = None
+        self.account_id = None # Actual account ID (149...)
+        self.timestamp = None
+        
+        # Regional settings
+        self.pkt_type = "0515" if self.region == "IND" else "0515"
+        self.login_host = "loginbp.ggblueshark.com"
+        self.ld_host = "clientbp.common.ggbluefox.com"
+
+    async def _get_garena_token(self, session):
+        """Obtain Garena Guest access token."""
+        url = "https://100067.connect.garena.com/oauth/guest/token/grant"
+        data = {
+            "uid": self.uid,
+            "password": self.password,
+            "response_type": "token",
+            "client_type": "2",
+            "client_secret": GARENA_CLIENT_SECRET,
+            "client_id": GARENA_CLIENT_ID
+        }
+        async with session.post(url, data=data, ssl=False) as resp:
+            if resp.status == 200:
+                j = await resp.json()
+                return j.get("open_id"), j.get("access_token")
+        return None, None
+
+    async def _do_http_handshake(self):
+        """Dynamic handshake: Garena -> MajorLogin -> GetLoginData."""
+        async with aiohttp.ClientSession() as session:
+            # 1. Garena Login
+            url = "https://100067.connect.garena.com/oauth/guest/token/grant"
+            headers = {
+                "Host": "100067.connect.garena.com",
+                "User-Agent": "GarenaMSDK/4.0.19P4(G011A ;Android 10;en;EN;)",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept-Encoding": "gzip, deflate, br",
+                "Connection": "close",
+            }
+            data = {
+                "uid": self.uid,
+                "password": self.password,
+                "response_type": "token",
+                "client_type": "2",
+                "client_secret": GARENA_CLIENT_SECRET,
+                "client_id": GARENA_CLIENT_ID
+            }
+            async with session.post(url, data=data, headers=headers, ssl=False) as resp:
+                if resp.status != 200:
+                    print(f"[Glory] {self.uid} Garena Login failed: {resp.status}", flush=True)
+                    return False
+                j = await resp.json()
+                open_id = j.get("open_id")
+                access_token = j.get("access_token")
+            
+            if not access_token: return False
+
+            # 2. MajorLogin (Binary Template)
+            OLD_ACCESS_TOKEN = "ff90c07eb9815af30a43b4a9f6019516e0e4c703b44092516d0defa4cef51f2a"
+            OLD_OPEN_ID = "996a629dbcdb3964be6b6978f5d814db"
+            template_hex = "1a13323032352d30372d33302031313a30323a3531220966726565206669726528013a07312e3132302e31422c416e64726f6964204f5320372e312e32202f204150492d323320284e32473438482f373030323530323234294a0848616e6468656c645207416e64726f69645a045749464960c00c68840772033332307a1f41524d7637205646507633204e454f4e20564d48207c2032343635207c203480019a1b8a010f416472656e6f2028544d292036343092010d4f70656e474c20455320332e319a012b476f6f676c657c31663361643662372d636562342d343934622d383730622d623164616364373230393131a2010c3139372e312e31322e313335aa0102656eb201203939366136323964626364623339363462653662363937386635643831346462ba010134c2010848616e6468656c64ca011073616d73756e6720534d2d473935354eea014066663930633037656239383135616633306134336234613966363031393531366530653463373033623434303932353136643064656661346365663531663261f00101ca0207416e64726f6964d2020457494649ca03203734323862323533646566633136343031386336303461316562626665626466e003daa907e803899b07f003bf0ff803ae088004999b078804daa9079004999b079804daa907c80403d204262f646174612f6170702f636f6d2e6474732e667265656669726574682d312f6c69622f61726de00401ea044832303837663631633139663537663261663465376665666630623234643964397c2f646174612f6170702f636f6d2e6474732e667265656669726574682d312f626173652e61706bf00403f804018a050233329a050a32303139313138363933a80503b205094f70656e474c455332b805ff7fc00504e005dac901ea0507616e64726f6964f2055c4b71734854394748625876574c6668437950416c52526873626d43676542557562555551317375746d525536634e30524f3751453141486e496474385963784d614c575437636d4851322b7374745279377830663935542b6456593d8806019006019a060134a2060134b2061e40001147550d0c074f530b4d5c584d57416657545a065f2a091d6a0d5033"
+            
+            now_str = str(datetime.datetime.now())[:19]
+            pyl_bytes = bytes.fromhex(template_hex)
+            pyl_bytes = pyl_bytes.replace(OLD_ACCESS_TOKEN.encode(), access_token.encode())
+            pyl_bytes = pyl_bytes.replace(OLD_OPEN_ID.encode(), open_id.encode())
+            pyl_bytes = pyl_bytes.replace(b"2025-07-30 11:02:51", now_str.encode())
+            
+            cipher_enc = AES.new(key, AES.MODE_CBC, iv)
+            pyl_enc = cipher_enc.encrypt(pad(pyl_bytes, AES.block_size))
+            
+            ml_headers = {
+                "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 7.1.2; ASUS_Z01QD Build/QKQ1.190825.002)",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "ReleaseVersion": "OB52",
+                "X-GA": "v1 1",
+                "Connection": "Keep-Alive"
+            }
+            
+            async with session.post(f"https://{self.login_host}/MajorLogin", data=pyl_enc, headers=ml_headers, ssl=False) as resp:
+                if resp.status != 200:
+                    print(f"[Glory] {self.uid} MajorLogin failed: {resp.status}", flush=True)
+                    return False
+                res_body = await resp.read()
+            
+            ml_res = MajorLoginRes_pb2.MajorLoginRes()
+            try:
+                ml_res.ParseFromString(res_body)
+            except:
+                cipher_dec = AES.new(key, AES.MODE_CBC, iv)
+                ml_res_dec = unpad(cipher_dec.decrypt(res_body), AES.block_size)
+                ml_res.ParseFromString(ml_res_dec)
+            
+            fields = {f[0].number: f[1] for f in ml_res.ListFields()}
+            self.account_id = fields.get(1)
+            self.session_token = fields.get(8)
+            ld_url = fields.get(10)
+            self.timestamp = fields.get(21) or fields.get(15)
+            self.key = fields.get(22) or key
+            self.iv = fields.get(23) or iv
+            
+            if not self.session_token or not ld_url:
+                print(f"[Glory] {self.uid} Handshake missing token/URL", flush=True)
+                return False
+
+            # 3. GetLoginData
+            ld_headers = ml_headers.copy()
+            ld_headers["Authorization"] = f"Bearer {self.session_token}"
+            ld_headers["Host"] = self.ld_host
+            
+            async with session.post(f"{ld_url}/GetLoginData", data=pyl_enc, headers=ld_headers, ssl=False) as resp:
+                if resp.status != 200:
+                    print(f"[Glory] {self.uid} GetLoginData failed: {resp.status}", flush=True)
+                    return False
+                ld_body = await resp.read()
+                
+            ld_res = PorTs_pb2.GetLoginData()
+            ld_res.ParseFromString(ld_body)
+            
+            self.online_target = getattr(ld_res, 'Online_IP_Port', None)
+            self.whisper_target = getattr(ld_res, 'AccountIP_Port', None)
+            
+            if not self.online_target and not self.whisper_target:
+                print(f"[Glory] {self.uid} No TCP targets found", flush=True)
+                return False
+            
+            return True
+
+    def _make_packet(self, proto_bytes, pkt_type):
+        """Create a standard 6-byte header TCP packet."""
+        cipher = AES.new(self.key, AES.MODE_CBC, self.iv)
+        enc = cipher.encrypt(pad(proto_bytes, AES.block_size))
+        
+        # Header: Type (2) + 000000 (3) + Len (1) = 6 bytes? 
+        # Actually let's use the one from xC4 which is verified.
+        l_hex = format(len(enc), 'x')
+        if len(l_hex) == 1: l_hex = "0" + l_hex
+        
+        if len(l_hex) == 2: header = pkt_type + "000000"
+        elif len(l_hex) == 3: header = pkt_type + "00000"
+        elif len(l_hex) == 4: header = pkt_type + "0000"
+        else: header = pkt_type + "000" # Should not happen for small packets
+        
+        return bytes.fromhex(header + l_hex) + enc
+
+    def connect(self):
+        """Main entry point: Handshake -> TCP Connect -> Login -> Listen."""
+        print(f"[Glory] {self.uid} Starting connect sequence...", flush=True)
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        if not loop.run_until_complete(self._do_http_handshake()):
+            print(f"[Glory] {self.uid} Handshake failed", flush=True)
+            return
+
+        try:
+            if self.online_target:
+                o_ip, o_port = self.online_target.split(":")
+                self.online_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.online_sock.settimeout(15)
+                self.online_sock.connect((o_ip, int(o_port)))
+                
+            if self.whisper_target:
+                w_ip, w_port = self.whisper_target.split(":")
+                self.whisper_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.whisper_sock.settimeout(15)
+                self.whisper_sock.connect((w_ip, int(w_port)))
+                
+            print(f"[Glory] {self.uid} Connected to TCP servers", flush=True)
+            
+            if self._login():
+                print(f"[Glory] {self.uid} Login OK on both servers", flush=True)
+                if self.online_sock:
+                    threading.Thread(target=self._listen, args=(self.online_sock, "Online"), daemon=True).start()
+                if self.whisper_sock:
+                    threading.Thread(target=self._listen, args=(self.whisper_sock, "Whisper"), daemon=True).start()
+                
+                while self.running:
+                    time.sleep(1)
+        except Exception as e:
+            print(f"[Glory] {self.uid} TCP Error: {e}", flush=True)
+        finally:
+            self.cleanup()
+
+    def _login(self):
+        """Craft and send the special '0115' login packet."""
+        token_hex = self.session_token.encode().hex()
+        cipher = AES.new(self.key, AES.MODE_CBC, self.iv)
+        enc_token = cipher.encrypt(pad(bytes.fromhex(token_hex), AES.block_size))
+        
+        # Calculate specialized header
+        acc_hex = hex(int(self.account_id))[2:]
+        time_hex = format(self.timestamp, 'x')
+        if len(time_hex) % 2 != 0: time_hex = "0" + time_hex
+        
+        l_hex = format(len(enc_token), 'x')
+        if len(l_hex) == 1: l_hex = "0" + l_hex
+        
+        # Zeros based on account ID length
+        length = len(acc_hex)
+        if length == 9: zeros = "0000000"
+        elif length == 10: zeros = "000000"
+        else: zeros = "00000000" # Fallback
+        
+        head = f"0115{zeros}{acc_hex}{time_hex}00000{l_hex}"
+        login_pkt = bytes.fromhex(head) + enc_token
+        
+        ok = False
+        if self.online_sock:
+            self.online_sock.sendall(login_pkt)
+            try:
+                resp = self.online_sock.recv(1024)
+                if len(resp) > 0: ok = True
+            except: pass
+            
+        if self.whisper_sock:
+            self.whisper_sock.sendall(login_pkt)
+            try:
+                resp = self.whisper_sock.recv(1024)
+                if len(resp) > 0: ok = True
+            except: pass
+            
+        return ok
+
+    def _listen(self, sock, label):
+        sock.settimeout(120)  # Increase timeout
+        while self.running:
+            try:
+                header = _recv_exact(sock, 6) # Read 6-byte header
+                if not header:
+                    print(f"[Glory] {self.uid} {label} socket closed by server.", flush=True)
+                    break
+                
+                # Length is the last bytes of the header
+                # In xC4, it's variable length hex string at the end.
+                # Since we always read 6 bytes, the length is the last 1-2 bytes.
+                enc_len = header[5] # Simple case for len < 256
+                if header[4] != 0: # Handle len > 255 if needed
+                     enc_len = int.from_bytes(header[4:6], 'big') 
+                
+                if enc_len == 0: continue
+                body = _recv_exact(sock, enc_len)
+                if not body:
+                    print(f"[Glory] {self.uid} {label} body read failed.", flush=True)
+                    break
+                
+                cipher = AES.new(self.key, AES.MODE_CBC, self.iv)
+                dec = unpad(cipher.decrypt(body), AES.block_size)
+                
+                self._handle_packet(header[0:2].hex(), dec, label)
+            except Exception as e:
+                print(f"[Glory] {self.uid} {label} Exception: {e}", flush=True)
+                break
+
+    def _handle_packet(self, type_hex, data, label):
+        """Process incoming packet data."""
+        # print(f"[Glory] {self.uid} {label} pkt {type_hex} len {len(data)}", flush=True) # Uncomment for deep debug
+        
+        # In main.py, invitations arrive via whisper (0503) or online (various).
+        # We need to print what we get to debug squad invites.
+        if type_hex not in ["0001", "0116", "0516"]: # Ignore common heartbeats/login acks
+             print(f"[Glory] {self.uid} {label} Packet: {type_hex} | Len: {len(data)} | Hex: {data[:64].hex()}", flush=True)
+
+        if type_hex == "0503" or type_hex == "0516" or type_hex == "0501" or type_hex == "02e1" or type_hex == "0521":
+            # Squad invitation/update is often nested protobuf in 05xx
+            # Try to find user ID or team session
+            pass
+        try:
+            # Look for Squad Invite (field 5.1 and 5.8)
+            # Invites usually come on the Online socket
+            if label == "Online":
+                owner_uid = self._extract_field(data, (5, 1))
+                team_session = self._extract_field(data, (5, 8))
+                
+                if owner_uid and team_session:
+                    print(f"[Glory] {self.uid} Invite from {owner_uid}", flush=True)
+                    self._send_accept_sq(owner_uid, team_session)
+        except Exception as e:
+            pass
+
+    def _extract_field(self, data, tag_path):
+        """Extract a field following a path of tags. Supports varint and length-delimited."""
+        curr_data = data
+        for depth, target_tag in enumerate(tag_path):
+            i = 0
+            found = False
+            while i < len(curr_data):
+                try:
+                    tag_byte = curr_data[i]; i += 1
+                    f_num = tag_byte >> 3
+                    w_type = tag_byte & 0x07
+                    
+                    # Decode varint (value or length)
+                    val = 0; shift = 0
+                    while True:
+                        b = curr_data[i]; i += 1
+                        val |= (b & 0x7F) << shift
+                        if not (b & 0x80): break
+                        shift += 7
+                    
+                    if f_num == target_tag:
+                        if w_type == 0: # Varint
+                            if depth == len(tag_path) - 1: return val
+                            return None # Varint can't be a parent
+                        elif w_type == 2: # Length-delimited
+                            field_data = curr_data[i:i+val]
+                            if depth == len(tag_path) - 1: return field_data
+                            curr_data = field_data
+                            found = True
+                            break
+                        else: # Skip fixed bits
+                            if w_type == 1: i += 8
+                            elif w_type == 5: i += 4
+                    else:
+                        if w_type == 2: i += val
+                        elif w_type == 1: i += 8
+                        elif w_type == 5: i += 4
+                except: return None
+            if not found: return None
+        return None
+
+    def _send_accept_sq(self, owner_uid, team_session):
+        """Send command 1: 4 to accept squad (matching main.py)."""
+        # Nested field 9 (Version/Client info)
+        f9 = (_make_field_int(2, 1393) + 
+              _make_field_str(4, "mossa") + 
+              _make_field_int(6, 11) + 
+              _make_field_str(8, "1.120.1") + 
+              _make_field_int(9, 3) + 
+              _make_field_int(10, 2))
+        
+        # Nested field 2 (Main payload)
+        f2 = (_make_field_int(1, int(owner_uid)) + 
+              _make_field_int(3, int(self.account_id)) + 
+              _make_field_str(4, b"\x01") + 
+              _make_field_int(8, 1) + 
+              _make_field_str(9, f9) + 
+              _make_field_str(10, team_session) + 
+              _make_field_int(12, 1) + 
+              _make_field_str(13, "en") + 
+              _make_field_str(16, "OR"))
+        
+        proto = _make_field_int(1, 4) + _make_field_str(2, f2)
+        pkt = self._make_packet(proto, "0515")
+        if self.online_sock: self.online_sock.sendall(pkt)
+        print(f"[Glory] {self.uid} Joined squad of {owner_uid}. Sending Ready...", flush=True)
+        time.sleep(1)
+        self._send_ready()
+
+    def _send_ready(self):
+        """Send command 1: 9 to set Ready."""
+        # Simple {1: 9} varint field
+        proto = _make_field_int(1, 9)
+        pkt = self._make_packet(proto, "0515")
+        if self.online_sock: self.online_sock.sendall(pkt)
+        print(f"[Glory] {self.uid} READY!")
+
+    def _heartbeat(self):
+        """Keep-alive heartbeat."""
+        while self.running:
+            for _ in range(20):
+                if not self.running: break
+                time.sleep(1)
+            if not self.running: break
+            
+            try:
+                proto = _make_field_int(1, 0)
+                pkt = self._make_packet(proto, "0000")
+                if self.online_sock: self.online_sock.sendall(pkt)
+                if self.whisper_sock: self.whisper_sock.sendall(pkt)
+            except: pass
+
+    def cleanup(self):
+        self.running = False
+        if self.online_sock:
+            try: self.online_sock.close()
+            except: pass
+        self.online_sock = None
+        if self.whisper_sock:
+            try: self.whisper_sock.close()
+            except: pass
+        self.whisper_sock = None
+
+def start_glory_thread(uid, password, region='IND'):
+    bot = GloryFarmer(uid, password, region)
+    t = threading.Thread(target=bot.connect, daemon=True)
+    t.start()
+    return t
+
+@app.route('/start_glory', methods=['GET'])
+def start_glory():
+    region = request.args.get('region', 'IND').upper()
+    try:
+        limit = int(request.args.get('count', 100))
+    except:
+        limit = 100
+    
+    # Load accounts from file
+    acc_file = f"account_{region.lower()}.json"
+    if not os.path.exists(acc_file):
+        return jsonify({"error": "Account file not found"}), 400
+        
+    with open(acc_file, "r") as f:
+        accounts = json.load(f)
+        
+    started = 0
+    print(f"[Glory] Starting {limit} bots for {region}...", flush=True)
+    for acc in accounts:
+        if started >= limit: break
+        uid = acc.get("uid")
+        password = acc.get("password")
+        if uid and password:
+            print(f"[Glory] Starting bot {uid}...", flush=True)
+            start_glory_thread(uid, password, region)
+            started += 1
+            time.sleep(1) # Slow start to avoid rate limits
+            
+    return jsonify({"status": "Glory Farming Started", "region": region, "count": started})
+
+
+if __name__ == "__main__":
+    app.run(
+        host="127.0.0.1",
+        port=5009,
+        debug=False
+    )
